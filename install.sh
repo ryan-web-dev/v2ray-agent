@@ -4214,9 +4214,41 @@ EOF
 }
 
 # 添加Xray-core 出站
+# Detect the SOCKS outbound settings schema supported by the installed Xray binary.
+# Xray 26.12.22 and newer use flat settings; older releases use settings.servers.
+xraySocksOutboundFormat() {
+    local xrayBin=${1:-${ctlPath:-}}
+    local versionOutput major minor patch
+
+    if [[ -z "${xrayBin}" || ! -x "${xrayBin}" ]]; then
+        echoContent red " ---> 无法识别 Xray 版本：Xray 二进制不存在或不可执行（${xrayBin:-ctlPath 未设置}）"
+        return 1
+    fi
+    versionOutput=$("${xrayBin}" --version 2>&1) || {
+        echoContent red " ---> 无法识别 Xray 版本：执行 ${xrayBin} --version 失败"
+        return 1
+    }
+    if [[ ! "${versionOutput}" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        echoContent red " ---> 无法识别 Xray 版本号：${versionOutput}"
+        return 1
+    fi
+    major=${BASH_REMATCH[1]}
+    minor=${BASH_REMATCH[2]}
+    patch=${BASH_REMATCH[3]}
+    major=$((10#${major}))
+    minor=$((10#${minor}))
+    patch=$((10#${patch}))
+
+    if (( major > 26 || (major == 26 && (minor > 12 || (minor == 12 && patch >= 22))) )); then
+        printf '%s\n' flat
+    else
+        printf '%s\n' legacy
+    fi
+}
+
 addXrayOutbound() {
     local tag=$1 dir=${2:-/etc/v2ray-agent/xray/conf}
-    local domainStrategy=
+    local domainStrategy= socksFormat
 
     if echo "${tag}" | grep -q "IPv4"; then
         domainStrategy="ForceIPv4"
@@ -4270,30 +4302,22 @@ EOF
     fi
     # socks5 outbound
     if echo "${tag}" | grep -q "socks5"; then
-        cat <<EOF >"${dir}/${tag}.json" || return 1
-{
-  "outbounds": [
-    {
-      "protocol": "socks",
-      "tag": "${tag}",
-      "settings": {
-        "servers": [
-          {
-            "address": "${socks5RoutingOutboundIP}",
-            "port": ${socks5RoutingOutboundPort},
-            "users": [
-              {
-                "user": "${socks5RoutingOutboundUserName}",
-                "pass": "${socks5RoutingOutboundPassword}"
-              }
-            ]
-          }
-        ]
-      }
-    }
-  ]
-}
-EOF
+        socksFormat=$(xraySocksOutboundFormat) || return 1
+        jq -n \
+            --arg tag "${tag}" \
+            --arg address "${socks5RoutingOutboundIP}" \
+            --argjson port "${socks5RoutingOutboundPort}" \
+            --arg username "${socks5RoutingOutboundUserName}" \
+            --arg password "${socks5RoutingOutboundPassword}" \
+            --arg format "${socksFormat}" '
+          {outbounds:[{protocol:"socks",tag:$tag,settings:
+            (if $format=="flat" then
+               {address:$address,port:$port}
+               + (if $username=="" then {} else {user:$username,pass:$password} end)
+             else
+               {servers:[{address:$address,port:$port}
+                 + (if $username=="" then {} else {users:[{user:$username,pass:$password}]} end)]}
+             end)}]}' >"${dir}/${tag}.json" || return 1
     fi
     if echo "${tag}" | grep -q "wireguard_out_IPv4"; then
         cat <<EOF >"${dir}/${tag}.json" || return 1
@@ -9403,11 +9427,14 @@ socks5OutboundCheckUserRemoval() (
 
 # Expand targets as OR while retaining each inbound/authentication pair.
 socks5OutboundBuild() {
-    local core=$1 state=$2 routes
+    local core=$1 state=$2 routes xraySocksFormat=legacy
     routes=$(socks5OutboundReadRoutes "$state/routes.json") || return 1
     socks5OutboundCheckUsers "$routes" "$core" || return 1
+    if [[ "$core" == "xray" ]]; then
+        xraySocksFormat=$(xraySocksOutboundFormat) || return 1
+    fi
     jq -n --slurpfile ns "$state/outbounds.json" --argjson rs "$routes" \
-        --arg core "$core" '
+        --arg core "$core" --arg xraySocksFormat "$xraySocksFormat" '
       def tag($id): first($ns[0].nodes[]|select(.id==$id)) |
           ("socks5_"+.id);
       def active: select(.enabled);
@@ -9454,15 +9481,20 @@ socks5OutboundBuild() {
           if $core=="sing-box" then
             {type:"socks",tag:tag(.id),server:.server,server_port:.server_port,version:"5"}
             + (if (.username // "")=="" then {} else {username:.username,password:.password} end)
+          elif $xraySocksFormat=="flat" then
+            {protocol:"socks",tag:tag(.id),settings:
+              ({address:.server,port:.server_port}
+               + (if (.username // "")=="" then {} else {user:.username,pass:.password} end))}
           else
             {protocol:"socks",tag:tag(.id),settings:{servers:[
               {address:.server,port:.server_port}
               + (if (.username // "")=="" then {} else {users:[{user:.username,pass:.password}]} end)]}}
           end],
         rules: [$routes[]|expand(.)[]],
-        # Keep scope metadata so Xray ordering can distinguish selective routes
-        # from routes that intentionally capture all traffic for their selectors.
-        has_all_routes: any($routes[]; .scope=="all"),
+        # Keep all-scope and selective routes separate for Xray ordering.
+        # sing-box continues to consume the combined rules array unchanged.
+        all_rules: [$routes[]|select(.scope=="all")|expand(.)[]],
+        selective_rules: [$routes[]|select(.scope!="all")|expand(.)[]],
         rule_sets: ([ $routes[]|(.rule_sets)[] |
           {tag:settag(.),type:"remote",format:"binary",
            url:("https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-"+.+".srs")} ]
@@ -9471,37 +9503,38 @@ socks5OutboundBuild() {
       }'
 }
 
-# Preserve preprocessing guards and the source routing order for selective Xray routes.
-# Only scope=all is allowed to move explicit deny rules ahead of managed routes.
+# Keep preprocessing guards first without changing the source routing order.
+# For Xray, only scope=all routes may move explicit deny rules ahead of managed routes.
 socks5OutboundOrder() {
     local core=$1 original=$2 compiled=$3 prefix=${4:-'[]'}
     jq -n --slurpfile original "$original" --slurpfile managed "$compiled" --arg core "$core" --argjson prefix "$prefix" '
       def hard_guard:
         if $core=="sing-box" then
           ((.action // "") | IN("sniff","hijack-dns","resolve","route-options","reject"))
-          or (.outbound as $tag | ($managed[0].guard_tags // [] | index($tag))!=null)
-        else (.outboundTag as $tag | ($managed[0].guard_tags // [] | index($tag))!=null)
-          or ((.inboundTag // []) | any(startswith("dokodemo-in-"))) end;
+        else ((.inboundTag // []) | any(startswith("dokodemo-in-"))) end;
       def deny_guard:
         if $core=="sing-box" then
-          (.outbound // "" | test("^(block|blackhole(_out)?|socks5_deny)$"))
-        else (.outboundTag // "" | test("^(block|blackhole(_out)?|socks5_deny)$")) end;
+          (.outbound as $tag | ($managed[0].guard_tags // [] | index($tag))!=null)
+          or (.outbound // "" | test("^(block|blackhole(_out)?|socks5_deny)$"))
+        else (.outboundTag as $tag | ($managed[0].guard_tags // [] | index($tag))!=null)
+          or (.outboundTag // "" | test("^(block|blackhole(_out)?|socks5_deny)$")) end;
       ($original[0] // []) as $old |
       if $core=="sing-box" then
         [$old[] | select(hard_guard or deny_guard)] + $prefix + $managed[0].rules
         + [$old[] | select((hard_guard or deny_guard)|not)]
-      elif ($managed[0].has_all_routes // false) then
-        # An all-scope route intentionally takes precedence over ordinary routing,
-        # but never over explicit deny rules or preprocessing guards.
+      elif (($managed[0].all_rules // [])|length)>0 then
+        # All-scope rules intentionally take precedence over ordinary routing,
+        # but explicit denials and preprocessing guards must remain ahead.
         [$old[] | select(hard_guard)] + $prefix
         + [$old[] | select((hard_guard|not) and deny_guard)]
-        + $managed[0].rules
+        + ($managed[0].all_rules // [])
         + [$old[] | select((hard_guard|not) and (deny_guard|not))]
+        + ($managed[0].selective_rules // [])
       else
         # Selective routes must not reorder existing DIRECT/BLACKHOLE rules.
         [$old[] | select(hard_guard)] + $prefix
         + [$old[] | select(hard_guard|not)]
-        + $managed[0].rules
+        + ($managed[0].selective_rules // $managed[0].rules // [])
       end'
 }
 
